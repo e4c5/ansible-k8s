@@ -1,0 +1,65 @@
+---
+- name: Configure HAProxy load balancer for Kubernetes API
+  hosts: loadbalancer
+  become: true
+  vars:
+    haproxy_cfg: /etc/haproxy/haproxy.cfg
+    include_all_backends: false  # set true after all CPs join
+  tasks:
+    - name: Compute active control plane backends
+      set_fact:
+        control_planes_active: "{{ [{'name': 'cp1', 'ip': '192.168.100.11'}] if not include_all_backends else [
+          {'name': 'cp1', 'ip': '192.168.100.11'}, {'name': 'cp2', 'ip': '192.168.100.12'}, {'name': 'cp3', 'ip': '192.168.100.13'}
+        ] }}"
+
+    - name: Install HAProxy and SELinux tools
+      package:
+        name:
+          - haproxy
+          - policycoreutils-python-utils
+        state: present
+
+    - name: Allow HAProxy to bind to TCP/6443 on SELinux systems
+      command: semanage port -a -t http_port_t -p tcp 6443
+      register: semanage_add
+      failed_when: false
+      changed_when: semanage_add.rc == 0
+
+    - name: Ensure SELinux port label is correct (modify if already present)
+      command: semanage port -m -t http_port_t -p tcp 6443
+      register: semanage_mod
+      failed_when: false
+      changed_when: semanage_mod.rc == 0
+
+    - name: Deploy HAProxy configuration
+      template:
+        src: ../../templates/haproxy.cfg.j2
+        dest: "{{ haproxy_cfg }}"
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Restart haproxy
+
+    - name: Open firewall port 6443/tcp on lb (firewalld)
+      command: firewall-cmd --permanent --add-port=6443/tcp
+      register: fw_open
+      failed_when: false
+      changed_when: fw_open.rc == 0
+
+    - name: Reload firewalld
+      command: firewall-cmd --reload
+      register: fw_reload
+      failed_when: false
+      changed_when: fw_reload.rc == 0
+
+    - name: Enable and start HAProxy
+      systemd:
+        name: haproxy
+        enabled: true
+        state: started
+
+  handlers:
+    - name: Restart haproxy
+      systemd:
+        name: haproxy
+        state: restarted

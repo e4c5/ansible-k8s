@@ -1,0 +1,73 @@
+---
+- name: Gather join commands on cp1
+  hosts: cp1
+  become: true
+  tasks:
+    - name: Wait for kubeadm init to complete
+      wait_for:
+        path: /etc/kubernetes/admin.conf
+        timeout: 600
+
+    - name: Generate worker join command
+      command: kubeadm token create --print-join-command --ttl 30m
+      register: worker_join
+
+    - name: Upload certs key and capture
+      command: kubeadm init phase upload-certs --upload-certs
+      register: certs_out
+      changed_when: false
+
+    - name: Set control-plane join command fact
+      set_fact:
+        worker_join_cmd: "{{ worker_join.stdout }}"
+        cert_key: "{{ certs_out.stdout_lines | last }}"
+        control_plane_join_cmd: "{{ worker_join.stdout }} --control-plane --certificate-key {{ certs_out.stdout_lines | last }}"
+
+- name: Join additional control planes
+  hosts: "control_planes:!cp1"
+  become: true
+  tasks:
+    - name: Run control-plane join
+      shell: "{{ hostvars['cp1']['control_plane_join_cmd'] }}"
+      args:
+        creates: /etc/kubernetes/pki/apiserver.crt
+
+- name: Join worker nodes
+  hosts: workers
+  become: true
+  tasks:
+    - name: Run worker join
+      shell: "{{ hostvars['cp1']['worker_join_cmd'] }}"
+      args:
+        creates: /etc/kubernetes/kubelet.conf
+
+- name: Fetch kubeconfig to local machine
+  hosts: cp1
+  become: true
+  tasks:
+    - name: Ensure local kube dir exists
+      delegate_to: localhost
+      become: false
+      run_once: true
+      file:
+        path: ".kube"
+        state: directory
+        mode: '0700'
+      tags: [fetch_kubeconfig]
+
+    - name: Copy admin.conf to /root/.kube/config for root too (on cp1)
+      copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /root/.kube/config
+        owner: root
+        group: root
+        mode: '0600'
+        remote_src: true
+      tags: [fetch_kubeconfig]
+
+    - name: Fetch admin.conf locally as .kube/config
+      fetch:
+        src: /etc/kubernetes/admin.conf
+        dest: "{{ playbook_dir }}/../../.kube/config"
+        flat: yes
+      tags: [fetch_kubeconfig]

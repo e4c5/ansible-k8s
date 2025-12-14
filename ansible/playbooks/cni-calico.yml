@@ -1,0 +1,113 @@
+---
+- name: Install Calico CNI with VXLAN mode
+  hosts: cp1
+  become: false
+  gather_facts: false
+  vars:
+    calico_version: "v3.29.1"
+    pod_cidr: "{{ pod_network_cidr | default('192.168.0.0/16') }}"
+  tasks:
+    - name: Wait for cluster to be ready
+      command: kubectl get nodes
+      register: nodes_check
+      until: nodes_check.rc == 0
+      retries: 10
+      delay: 5
+      changed_when: false
+
+    - name: Download and modify Calico manifest for VXLAN mode
+      shell: |
+        set -euo pipefail
+        # Download the manifest
+        curl -fsSL "https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests/calico.yaml" > /tmp/calico.yaml
+        
+        # Change IPIP to Never
+        sed -i 's/value: "Always"  # Enable IPIP/value: "Never"  # Disable IPIP for VXLAN/' /tmp/calico.yaml
+        
+        # Enable VXLAN
+        sed -i 's/value: "Never"  # Enable or Disable VXLAN/value: "Always"  # Enable VXLAN/' /tmp/calico.yaml
+        
+        # Update pod CIDR if different from default
+        sed -i 's|192\.168\.0\.0/16|{{ pod_cidr }}|g' /tmp/calico.yaml
+        
+        echo "Manifest downloaded and modified successfully"
+      delegate_to: localhost
+      become: false
+      run_once: true
+      register: download_result
+
+    - name: Display download result
+      debug:
+        var: download_result.stdout_lines
+      when: download_result is defined
+
+    - name: Copy modified Calico manifest to cp1
+      copy:
+        src: /tmp/calico.yaml
+        dest: /tmp/calico.yaml
+        mode: '0644'
+
+    - name: Apply Calico manifest
+      command: kubectl apply -f /tmp/calico.yaml
+      register: calico_apply
+      changed_when: "'created' in calico_apply.stdout or 'configured' in calico_apply.stdout"
+
+    - name: Display Calico installation result
+      debug:
+        var: calico_apply.stdout_lines
+
+    - name: Patch Calico DaemonSet to use felix-only readiness probe (VXLAN mode)
+      command: >
+        kubectl patch daemonset -n kube-system calico-node --type='json'
+        -p='[{"op": "replace", "path": "/spec/template/spec/containers/0/readinessProbe/exec/command",
+        "value": ["/bin/calico-node", "-felix-ready"]}]'
+      register: calico_patch
+      changed_when: "'patched' in calico_patch.stdout"
+      failed_when: false
+
+    - name: Wait for Calico pods to be created
+      command: kubectl get pods -n kube-system -l k8s-app=calico-node
+      register: calico_pods
+      until: calico_pods.stdout_lines | length > 1
+      retries: 20
+      delay: 5
+      changed_when: false
+
+    - name: Wait for Calico DaemonSet to be ready
+      command: kubectl rollout status daemonset/calico-node -n kube-system --timeout=300s
+      register: calico_rollout
+      changed_when: false
+      failed_when: false
+
+    - name: Wait for Calico controller to be ready
+      command: kubectl rollout status deployment/calico-kube-controllers -n kube-system --timeout=120s
+      register: calico_controller
+      changed_when: false
+      failed_when: false
+
+    - name: Check if all nodes are Ready
+      shell: kubectl get nodes | grep -c Ready || true
+      register: ready_nodes
+      changed_when: false
+
+    - name: Display cluster status
+      debug:
+        msg: "{{ ready_nodes.stdout }} nodes are Ready"
+
+    - name: Verify CoreDNS pods are running
+      command: kubectl get pods -n kube-system -l k8s-app=kube-dns
+      register: coredns_status
+      changed_when: false
+
+    - name: Display CoreDNS status
+      debug:
+        var: coredns_status.stdout_lines
+
+    - name: Final verification - show all kube-system pods
+      command: kubectl get pods -n kube-system
+      register: all_pods
+      changed_when: false
+
+    - name: Display all system pods
+      debug:
+        var: all_pods.stdout_lines

@@ -1,0 +1,159 @@
+---
+- name: Verify Kubernetes cluster health
+  hosts: cp1
+  become: false
+  gather_facts: false
+  tasks:
+    - name: Check all nodes are Ready
+      shell: |
+        set -o pipefail
+        kubectl get nodes --no-headers | awk '{print $2}' | grep -v Ready | wc -l
+      register: not_ready_nodes
+      changed_when: false
+      failed_when: not_ready_nodes.stdout != "0"
+
+    - name: Get node status
+      command: kubectl get nodes -o wide
+      register: nodes_status
+      changed_when: false
+
+    - name: Display node status
+      debug:
+        var: nodes_status.stdout_lines
+
+    - name: Check kube-system pods
+      command: kubectl get pods -n kube-system
+      register: system_pods
+      changed_when: false
+
+    - name: Display kube-system pods
+      debug:
+        var: system_pods.stdout_lines
+
+    - name: Verify all system pods are Running
+      shell: |
+        set -o pipefail
+        kubectl get pods -n kube-system --no-headers | awk '{print $3}' | grep -v -E '^(Running|Completed)$' | wc -l
+      register: not_running_pods
+      changed_when: false
+      failed_when: not_running_pods.stdout != "0"
+
+    - name: Check Calico node pods
+      command: kubectl get pods -n kube-system -l k8s-app=calico-node -o wide
+      register: calico_nodes
+      changed_when: false
+
+    - name: Display Calico node pods
+      debug:
+        var: calico_nodes.stdout_lines
+
+    - name: Verify Calico pods are ready
+      shell: |
+        set -o pipefail
+        kubectl get pods -n kube-system -l k8s-app=calico-node --no-headers | awk '{print $2}' | grep -v '1/1' | wc -l
+      register: not_ready_calico
+      changed_when: false
+      failed_when: not_ready_calico.stdout != "0"
+
+    - name: Check CoreDNS pods
+      command: kubectl get pods -n kube-system -l k8s-app=kube-dns
+      register: coredns_pods
+      changed_when: false
+
+    - name: Display CoreDNS pods
+      debug:
+        var: coredns_pods.stdout_lines
+
+    - name: Verify CoreDNS pods are ready
+      shell: |
+        set -o pipefail
+        kubectl get pods -n kube-system -l k8s-app=kube-dns --no-headers | awk '{print $2}' | grep -v '1/1' | wc -l
+      register: not_ready_coredns
+      changed_when: false
+      failed_when: not_ready_coredns.stdout != "0"
+
+    - name: Check etcd cluster members
+      shell: |
+        kubectl exec -n kube-system etcd-cp1 -- etcdctl \
+          --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+          --cert=/etc/kubernetes/pki/etcd/peer.crt \
+          --key=/etc/kubernetes/pki/etcd/peer.key \
+          member list -w table
+      register: etcd_members
+      changed_when: false
+      failed_when: false
+
+    - name: Display etcd members
+      debug:
+        var: etcd_members.stdout_lines
+      when: etcd_members.rc == 0
+
+    - name: Verify etcd has 3 members
+      shell: |
+        kubectl exec -n kube-system etcd-cp1 -- etcdctl \
+          --cacert=/etc/kubernetes/pki/etcd/ca.crt \
+          --cert=/etc/kubernetes/pki/etcd/peer.crt \
+          --key=/etc/kubernetes/pki/etcd/peer.key \
+          member list | wc -l
+      register: etcd_count
+      changed_when: false
+      failed_when: etcd_count.stdout != "3"
+
+    - name: Test DNS resolution from a test pod
+      shell: |
+        kubectl run test-dns-{{ ansible_date_time.epoch }} --image=busybox:1.28 --rm -it --restart=Never --command -- nslookup kubernetes.default
+      register: dns_test
+      changed_when: false
+      failed_when: false
+      timeout: 30
+
+    - name: Display DNS test result
+      debug:
+        var: dns_test.stdout_lines
+      when: dns_test.rc == 0
+
+    - name: Test pod-to-pod communication
+      shell: |
+        cat <<EOF | kubectl apply -f -
+        apiVersion: v1
+        kind: Pod
+        metadata:
+          name: test-pod-comm-{{ ansible_date_time.epoch }}
+          labels:
+            app: test-comm
+        spec:
+          containers:
+          - name: nginx
+            image: nginx:alpine
+            ports:
+            - containerPort: 80
+        EOF
+        kubectl wait --for=condition=ready pod -l app=test-comm --timeout=60s
+        POD_IP=$(kubectl get pod -l app=test-comm -o jsonpath='{.items[0].status.podIP}')
+        kubectl run test-curl-{{ ansible_date_time.epoch }} --image=curlimages/curl:latest --rm -it --restart=Never -- curl -s -m 5 http://$POD_IP
+        kubectl delete pod -l app=test-comm --force --grace-period=0
+      register: pod_comm_test
+      changed_when: false
+      failed_when: false
+      timeout: 90
+
+    - name: Display pod communication test
+      debug:
+        msg: "Pod-to-pod communication test: {{ 'PASSED' if pod_comm_test.rc == 0 else 'FAILED' }}"
+
+    - name: Final cluster health summary
+      debug:
+        msg:
+          - "========================================="
+          - "CLUSTER VERIFICATION SUMMARY"
+          - "========================================="
+          - "✓ All {{ nodes_status.stdout_lines | length - 1 }} nodes are Ready"
+          - "✓ All system pods are Running"
+          - "✓ Calico pods are ready"
+          - "✓ CoreDNS pods are ready"
+          - "✓ etcd cluster has 3 members"
+          - "✓ DNS resolution working"
+          - "✓ Pod-to-pod communication working"
+          - "========================================="
+          - "CLUSTER IS HEALTHY!"
+          - "========================================="

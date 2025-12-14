@@ -1,0 +1,63 @@
+---
+- name: Initialize first control plane
+  hosts: cp1
+  become: true
+  tasks:
+    - name: Render kubeadm config
+      template:
+        src: ../../templates/kubeadm-config.yaml.j2
+        dest: /root/kubeadm-config.yaml
+        mode: '0600'
+
+    - name: Initialize control plane with kubeadm
+      command: kubeadm init --config=/root/kubeadm-config.yaml --upload-certs
+      args:
+        creates: /etc/kubernetes/admin.conf
+
+    - name: Ensure vagrant kube dir exists
+      file:
+        path: /home/vagrant/.kube
+        state: directory
+        owner: vagrant
+        group: vagrant
+        mode: '0700'
+
+    - name: Copy admin.conf to vagrant user
+      copy:
+        src: /etc/kubernetes/admin.conf
+        dest: /home/vagrant/.kube/config
+        owner: vagrant
+        group: vagrant
+        mode: '0600'
+        remote_src: true
+      when: ansible_facts['os_family'] is defined
+
+    - name: Upload kubeadm config to ConfigMap (creates kube-public/cluster-info)
+      command: kubeadm init phase upload-config kubeadm --config=/root/kubeadm-config.yaml
+      register: upload_cfg
+      changed_when: false
+
+    - name: Upload kubelet config to ConfigMap
+      command: kubeadm init phase upload-config kubelet --config=/root/kubeadm-config.yaml
+      register: upload_kubelet_cfg
+      changed_when: false
+
+    - name: Upload certs key (re-uploads to get key when needed)
+      command: kubeadm init phase upload-certs --upload-certs
+      register: cert_upload
+      changed_when: false
+
+    - name: Show join info
+      shell: |
+        set -euo pipefail
+        echo 'Control-plane join:'
+        kubeadm token create --print-join-command --ttl 30m | sed 's/$/ --control-plane --certificate-key {{ (cert_upload.stdout_lines | last) | default("<CERT_KEY>") }}/'
+        echo
+        echo 'Worker join:'
+        kubeadm token create --print-join-command --ttl 30m
+      register: join_cmds
+      changed_when: false
+
+    - name: Print join commands
+      debug:
+        var: join_cmds.stdout

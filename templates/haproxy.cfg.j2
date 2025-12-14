@@ -1,0 +1,24 @@
+# K8s API load balancer
+global
+  log /dev/log local0
+  log /dev/log local1 notice
+  maxconn 4096
+  daemon
+
+defaults
+  log     global
+  mode    tcp
+  option  tcplog
+  timeout connect 10s
+  timeout client  1m
+  timeout server  1m
+
+frontend k8s_api
+  bind *:6443
+  default_backend k8s_api_backends
+
+backend k8s_api_backends
+  balance roundrobin
+{% for cp in control_planes_active %}
+  server {{ cp.name }} {{ cp.ip }}:6443 check fall 3 rise 2
+{% endfor %}

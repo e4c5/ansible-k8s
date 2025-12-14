@@ -1,0 +1,175 @@
+---
+- name: Common setup for all Kubernetes nodes
+  hosts: control_planes,workers
+  become: true
+  vars:
+    containerd_config_path: /etc/containerd/config.toml
+  tasks:
+    - name: Disable swap (runtime)
+      command: swapoff -a
+      changed_when: false
+
+    - name: Ensure swap is disabled in fstab
+      replace:
+        path: /etc/fstab
+        regexp: '^([^#].*\sswap\s)'
+        replace: '# \1'
+      register: swap_fstab
+      failed_when: false
+
+    - name: Load required kernel modules now
+      command: "modprobe {{ item }}"
+      changed_when: false
+      loop:
+        - overlay
+        - br_netfilter
+        - vxlan
+
+    - name: Ensure modules are loaded on boot
+      copy:
+        dest: /etc/modules-load.d/k8s.conf
+        content: |
+          overlay
+          br_netfilter
+          vxlan
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Configure sysctl for Kubernetes networking
+      copy:
+        dest: /etc/sysctl.d/99-kubernetes-cri.conf
+        content: |
+          net.bridge.bridge-nf-call-iptables = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.ipv4.ip_forward = 1
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Apply sysctl changes
+      command: sysctl --system
+
+    - name: Install base packages
+      package:
+        name:
+          - containerd
+          - conntrack
+          - iproute-tc
+          - socat
+          - ebtables
+          - ethtool
+          - curl
+        state: present
+
+    - name: Write containerd config
+      template:
+        src: ../../templates/containerd-config.toml.j2
+        dest: "{{ containerd_config_path }}"
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Restart containerd
+
+    - name: Enable and start containerd
+      systemd:
+        name: containerd
+        enabled: true
+        state: started
+
+    - name: Configure Kubernetes repo (dnf)
+      copy:
+        dest: /etc/yum.repos.d/kubernetes.repo
+        content: |
+          [kubernetes]
+          name=Kubernetes
+          baseurl={{ k8s_yum_repo_baseurl }}
+          enabled=1
+          gpgcheck=1
+          gpgkey={{ k8s_yum_repo_gpgkey }}
+          exclude=kubelet kubeadm kubectl cri-tools kubernetes-cni
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Install Kubernetes components (latest within {{ k8s_major_minor }})
+      dnf:
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+        disable_excludes: kubernetes
+      notify: Restart kubelet
+
+    - name: Enable kubelet service
+      systemd:
+        name: kubelet
+        enabled: true
+        state: started
+
+    - name: Ensure lab host mappings exist in /etc/hosts
+      blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} ANSIBLE MANAGED K8S LAB HOSTS"
+        block: "{{ lookup('file', '../../templates/hosts-block.j2') }}"
+        create: yes
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Open control plane API port 6443/tcp (firewalld)
+      command: firewall-cmd --permanent --add-port=6443/tcp
+      when: inventory_hostname in groups['control_planes']
+      register: fwcp_open
+      failed_when: false
+      changed_when: fwcp_open.rc == 0
+
+    - name: Open control plane etcd client/peer ports 2379-2381/tcp (firewalld)
+      command: firewall-cmd --permanent --add-port=2379-2381/tcp
+      when: inventory_hostname in groups['control_planes']
+      register: fwetcd_open
+      failed_when: false
+      changed_when: fwetcd_open.rc == 0
+
+    - name: Open BGP port 179/tcp for Calico (firewalld)
+      command: firewall-cmd --permanent --add-port=179/tcp
+      register: fwbgp_open
+      failed_when: false
+      changed_when: fwbgp_open.rc == 0
+
+    - name: Open kubelet port 10250/tcp (firewalld)
+      command: firewall-cmd --permanent --add-port=10250/tcp
+      register: fwkubelet_open
+      failed_when: false
+      changed_when: fwkubelet_open.rc == 0
+
+    - name: Open Calico VXLAN port 4789/udp (firewalld)
+      command: firewall-cmd --permanent --add-port=4789/udp
+      register: fwvxlan_open
+      failed_when: false
+      changed_when: fwvxlan_open.rc == 0
+
+    - name: Open NodePort range 30000-32767/tcp for services (firewalld)
+      command: firewall-cmd --permanent --add-port=30000-32767/tcp
+      when: inventory_hostname in groups['workers']
+      register: fwnodeport_open
+      failed_when: false
+      changed_when: fwnodeport_open.rc == 0
+
+    - name: Reload firewalld on nodes
+      command: firewall-cmd --reload
+      register: fw_reload_any
+      failed_when: false
+      changed_when: fw_reload_any.rc == 0
+
+  handlers:
+    - name: Restart containerd
+      systemd:
+        name: containerd
+        state: restarted
+
+    - name: Restart kubelet
+      systemd:
+        name: kubelet
+        state: restarted

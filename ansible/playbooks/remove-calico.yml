@@ -1,0 +1,75 @@
+---
+- name: Remove existing Calico CNI installation
+  hosts: cp1
+  become: false
+  gather_facts: false
+  tasks:
+    - name: Check if Calico CRDs exist
+      command: kubectl get crd | grep -i calico
+      register: calico_check
+      failed_when: false
+      changed_when: false
+
+    - name: Remove Calico resources using kubectl
+      shell: |
+        set -x
+        # Remove Calico installation if it exists
+        kubectl delete installation default --ignore-not-found=true --timeout=60s
+        kubectl delete apiserver default --ignore-not-found=true --timeout=60s
+        
+        # Remove Calico DaemonSet and Deployments
+        kubectl delete daemonset -n kube-system calico-node --ignore-not-found=true
+        kubectl delete deployment -n kube-system calico-kube-controllers --ignore-not-found=true
+        kubectl delete deployment -n kube-system calico-typha --ignore-not-found=true
+        
+        # Remove Calico ConfigMaps
+        kubectl delete cm -n kube-system calico-config --ignore-not-found=true
+        
+        # Remove Calico ServiceAccounts, ClusterRoles, ClusterRoleBindings
+        kubectl delete sa -n kube-system calico-node calico-kube-controllers --ignore-not-found=true
+        kubectl delete clusterrole calico-node calico-kube-controllers --ignore-not-found=true
+        kubectl delete clusterrolebinding calico-node calico-kube-controllers --ignore-not-found=true
+        
+        # Remove Calico CRDs (this will take care of all CRs)
+        kubectl get crd | grep calico | awk '{print $1}' | xargs -r kubectl delete crd --timeout=60s
+        kubectl get crd | grep tigera | awk '{print $1}' | xargs -r kubectl delete crd --timeout=60s
+        
+        echo "Calico removal complete"
+      when: calico_check.rc == 0
+      register: calico_removal
+      failed_when: false
+
+    - name: Display removal results
+      debug:
+        msg: "{{ calico_removal.stdout_lines | default('No Calico installation found to remove') }}"
+      when: calico_removal is defined
+
+- name: Remove Calico binaries from nodes
+  hosts: control_planes,workers
+  become: true
+  tasks:
+    - name: Remove Calico CNI binaries
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /opt/cni/bin/calico
+        - /opt/cni/bin/calico-ipam
+        - /etc/cni/net.d/10-calico.conflist
+        - /etc/cni/net.d/calico-kubeconfig
+      ignore_errors: true
+
+    - name: Remove Calico CNI config files
+      shell: rm -f /etc/cni/net.d/*calico*
+      changed_when: false
+      ignore_errors: true
+
+    - name: Restart containerd to clear any cached configs
+      systemd:
+        name: containerd
+        state: restarted
+
+    - name: Restart kubelet
+      systemd:
+        name: kubelet
+        state: restarted
